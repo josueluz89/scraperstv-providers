@@ -1,6 +1,6 @@
 {
   "name": "MasterScrap Providers",
-  "version": "1.15.8",
+  "version": "1.15.9",
   "scrapers": [
     {
       "id": "cinecalidad",
@@ -331,6 +331,27 @@
         "mp4"
       ],
       "logo": "https://www.google.com/s2/favicons?domain=pelisjuanita.org&sz=128",
+      "contentLanguage": [
+        "es"
+      ]
+    },
+    {
+      "id": "kronos4k",
+      "name": "KRONOS4K",
+      "description": "Addon Stremio KRONOS4K (org.kronos4k.engine): streams HLS en latino (1080p/720p) vía su endpoint /stream. Resuelve TMDB a IMDb con la llave TMDB del repo. Verificado 2026-11-26: MobLand S01E01, 3 streams validados; Matrix, 5. Solo video directo reproducible (validados en vivo).",
+      "version": "1.0.0",
+      "author": "Masters",
+      "supportedTypes": [
+        "movie",
+        "tv"
+      ],
+      "filename": "providers/kronos4k.js",
+      "enabled": true,
+      "formats": [
+        "m3u8",
+        "mp4"
+      ],
+      "logo": "https://img.icons8.com/fluency/96/play-button-circled.png",
       "contentLanguage": [
         "es"
       ]
