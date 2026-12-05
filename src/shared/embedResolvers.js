@@ -528,17 +528,116 @@ export async function resolveGoodstreamStream(embedUrl) {
   }
 }
 
+// Si el embed trae ?cf= (p. ej. videoapp.mov en pelisjuanita), el reto va
+// atado al origen que lo embebe: el GET debe llevar como Referer uno de los
+// orígenes permitidos del token cf (ao[0] o origin del JWT) y el POST va a la
+// misma URL con ?cf= (la acción del form). Con otro Referer el POST da 403 o
+// "forbidden_origin". El JWT solo se lee para sacar el origen permitido.
+function cfAllowedOrigin(embedUrl) {
+  try {
+    const m = String(embedUrl || '').match(/[?&]cf=([A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+)/);
+    if (!m) return null;
+    let payload = m[1].split('.')[1].replace(/-/g, '+').replace(/_/g, '/');
+    while (payload.length % 4) payload += '=';
+    const json = base64Decode(payload);
+    if (!json) return null;
+    const data = JSON.parse(json);
+    if (data && data.ao && data.ao.length) return data.ao[0];
+    if (data && data.origin) return data.origin;
+    return null;
+  } catch (e) { return null; }
+}
+
+// Vimeos — reto "pg" (2026-12-05): el embed ya no sirve el player directo.
+// La primera página es un form "Loading video..." con pg_challenge,
+// pg_credential y pg_context que el navegador postea solo (op=embed). El
+// POST necesita headers de navegador (Origin + Sec-Fetch-*); sin ellos da
+// 403 "Video authorization unavailable". El player trae el grant
+// XVSPlaybackGuard.create({credential, url}): el m3u8 solo responde 200 si
+// se pide con el header X-XVS-Playback: <credential> (sin él, 403 nginx).
+// El credential va en los headers del stream para que la validación
+// (checkUrl) y la app lo envíen también. Verificado en solitario 2026-12-05:
+// Dune (kuyys5orh2c6) y Boys (ohivhkfb418n) dan m3u8 200 dos veces seguidas.
+// El token pg NO va atado a la IP (0/150 sin header, 200 con header).
+function extractPgChallenge(html, embedUrl) {
+  try {
+    if (!html || html.indexOf('pg_challenge') === -1) return null;
+    const grab = (name) => {
+      const m = html.match(new RegExp('name="' + name + '"\\s+value="([^"]+)"'));
+      return m && m[1];
+    };
+    const challenge = grab('pg_challenge');
+    const credential = grab('pg_credential');
+    const context = grab('pg_context');
+    if (!challenge || !credential || !context) return null;
+    const fm = String(embedUrl || '').match(/embed-([^/.]+)\.html/i);
+    if (!fm) return null;
+    return { challenge, credential, context, fileCode: fm[1] };
+  } catch (e) { return null; }
+}
+
+function extractPlaybackGrant(html) {
+  try {
+    if (!html) return null;
+    const cm = html.match(/"credential"\s*:\s*"([0-9a-f]{64})"/i);
+    const um = html.match(/"url"\s*:\s*"(https?:[^"]+?\.m3u8[^"]*?)"/i);
+    if (!cm || !um) return null;
+    return { credential: cm[1], url: um[1].replace(/\\\//g, '/') };
+  } catch (e) { return null; }
+}
+
 export async function resolveVimeosStream(embedUrl) {
   try {
     const origin = getUrlOrigin(embedUrl);
+    const UA = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36';
+    // Con ?cf= el reto va atado al origen que embebe el video: el GET lleva
+    // ese origen como Referer (y headers de iframe); sin él, forbidden_origin.
+    const cfOrigin = cfAllowedOrigin(embedUrl);
+    const pageHeaders = {
+      'User-Agent': UA,
+      Accept: 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8',
+      Referer: cfOrigin || (origin + '/'),
+    };
+    if (cfOrigin) {
+      pageHeaders['Sec-Fetch-Dest'] = 'iframe';
+      pageHeaders['Sec-Fetch-Mode'] = 'navigate';
+      pageHeaders['Sec-Fetch-Site'] = 'cross-site';
+    }
     // Short budget: a hanging host must not eat the 40s provider cap.
-    const html = await fetchWithRetry(embedUrl, {
-      headers: {
-        'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36',
-        Accept: 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8',
-        Referer: origin + '/',
-      },
-    }, 1, 12000);
+    let html = await fetchWithRetry(embedUrl, { headers: pageHeaders }, 1, 12000);
+    // Reto pg: postear el form con headers de navegador, a la misma URL que
+    // sirvió el reto (con ?cf= si lo trae: es la acción del form).
+    const pg = extractPgChallenge(html, embedUrl);
+    if (pg) {
+      const body = 'op=embed'
+        + '&file_code=' + encodeURIComponent(pg.fileCode)
+        + '&pg_challenge=' + encodeURIComponent(pg.challenge)
+        + '&pg_credential=' + encodeURIComponent(pg.credential)
+        + '&pg_context=' + encodeURIComponent(pg.context);
+      html = await fetchWithRetry(embedUrl, {
+        method: 'POST',
+        body: body,
+        headers: {
+          'User-Agent': UA,
+          Accept: 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8',
+          Referer: embedUrl,
+          Origin: origin,
+          'Content-Type': 'application/x-www-form-urlencoded',
+          'Sec-Fetch-Dest': 'document',
+          'Sec-Fetch-Mode': 'navigate',
+          'Sec-Fetch-Site': 'same-origin',
+          'Sec-Fetch-User': '?1',
+          'Upgrade-Insecure-Requests': '1',
+        },
+      }, 1, 12000);
+      const grant = extractPlaybackGrant(html);
+      if (grant) {
+        const headers = { Referer: origin + '/', 'X-XVS-Playback': grant.credential };
+        const quality = await detectQualityFromM3U8(grant.url, headers);
+        return { url: grant.url, quality, headers };
+      }
+      // El POST no trajo grant (reto repetido o throttle): caer al camino viejo.
+    }
     const url = extractUrlsetM3U8(html);
     if (!url) return null;
     const quality = await detectQualityFromM3U8(url);

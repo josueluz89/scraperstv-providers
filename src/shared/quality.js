@@ -34,7 +34,7 @@ export function guessQualityFromUrl(url) {
   return numMatch ? numMatch[1] + 'p' : 'Unknown';
 }
 
-export async function detectQualityFromM3U8(url) {
+export async function detectQualityFromM3U8(url, extraHeaders) {
   // In Hermes/QuickJS there is no setTimeout budget - avoid extra fetch and guess instead
   if (typeof setTimeout === 'undefined') {
     return guessQualityFromUrl(url);
@@ -42,8 +42,12 @@ export async function detectQualityFromM3U8(url) {
   var guessed = guessQualityFromUrl(url);
   if (guessed !== 'Unknown') return guessed;
   try {
+    const headers = { 'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36' };
+    if (extraHeaders) {
+      for (const k in extraHeaders) headers[k] = extraHeaders[k];
+    }
     const res = await fetchWithTimeout(url, {
-      headers: { 'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36' },
+      headers: headers,
     }, 5000);
     if (!res.ok) return guessQualityFromUrl(url);
     const text = await res.text();

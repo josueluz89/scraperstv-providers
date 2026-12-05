@@ -1,6 +1,6 @@
 /**
  * lamovie - Built from src/lamovie/
- * Generated: 2026-10-22T08:11:39.080Z
+ * Generated: 2026-12-05T12:34:37.484Z
  */
 var __create = Object.create;
 var __defProp = Object.defineProperty;
@@ -6707,7 +6707,7 @@ function guessQualityFromUrl(url) {
   const numMatch = url.match(/[_-](\d{3,4})p/);
   return numMatch ? numMatch[1] + "p" : "Unknown";
 }
-function detectQualityFromM3U8(url) {
+function detectQualityFromM3U8(url, extraHeaders) {
   return __async(this, null, function* () {
     if (typeof setTimeout === "undefined") {
       return guessQualityFromUrl(url);
@@ -6716,8 +6716,13 @@ function detectQualityFromM3U8(url) {
     if (guessed !== "Unknown")
       return guessed;
     try {
+      const headers = { "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36" };
+      if (extraHeaders) {
+        for (const k in extraHeaders)
+          headers[k] = extraHeaders[k];
+      }
       const res = yield fetchWithTimeout(url, {
-        headers: { "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36" }
+        headers
       }, 5e3);
       if (!res.ok)
         return guessQualityFromUrl(url);
@@ -6881,6 +6886,24 @@ function getUrlOrigin(url) {
   const match = url.match(/^(https?:\/\/[^\/]+)/);
   return match ? match[1] : "";
 }
+function base64Decode2(input) {
+  const chars = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/=";
+  let str = input.replace(/=+$/, "");
+  let output = "";
+  if (str.length % 4 === 1)
+    return "";
+  for (let i = 0, bc = 0, bs = 0; i < str.length; i++) {
+    const char = str.charAt(i);
+    const idx = chars.indexOf(char);
+    if (idx === -1)
+      continue;
+    bs = bc % 4 ? bs * 64 + idx : idx;
+    if (bc++ % 4) {
+      output += String.fromCharCode(255 & bs >> (-2 * bc & 6));
+    }
+  }
+  return output;
+}
 function unpackPacked(html) {
   try {
     const pMatch = html.match(/eval\(function\(p,a,c,k,e,[premd]\)\{.*?\}\s*\('([\s\S]*?)',\s*(\d+),\s*(\d+),\s*'([\s\S]*?)'\.split\('\|'\)/);
@@ -6941,6 +6964,15 @@ function mapDomain(url) {
   }
   return result;
 }
+function pickWishCandidate(cands) {
+  if (!cands || !cands.length)
+    return null;
+  for (var i = 0; i < cands.length; i++) {
+    if (cands[i].indexOf("/stream/") !== -1)
+      return cands[i];
+  }
+  return cands[0];
+}
 function resolveHLSWishStream(embedUrl) {
   return __async(this, null, function* () {
     try {
@@ -6970,24 +7002,26 @@ function resolveHLSWishStream(embedUrl) {
       }
       if (!html)
         return null;
+      var allCands = [];
       const fileMatch = html.match(/file\s*:\s*["']([^"']+)["']/i);
-      if (fileMatch) {
-        let fileUrl = fileMatch[1];
+      if (fileMatch && allCands.indexOf(fileMatch[1]) === -1)
+        allCands.push(fileMatch[1]);
+      const unpacked = unpackPacked(html);
+      if (unpacked) {
+        var reM = /["']([^"']{30,}\.m3u8[^"']*)['"]/gi;
+        var mm;
+        while ((mm = reM.exec(unpacked)) !== null) {
+          if (allCands.indexOf(mm[1]) === -1)
+            allCands.push(mm[1]);
+        }
+      }
+      const picked = pickWishCandidate(allCands);
+      if (picked) {
+        let fileUrl = picked;
         if (fileUrl.startsWith("/"))
           fileUrl = origin + fileUrl;
         const quality = yield detectQualityFromM3U8(fileUrl);
         return { url: fileUrl, quality, headers: { Referer: origin + "/" } };
-      }
-      const unpacked = unpackPacked(html);
-      if (unpacked) {
-        const srcMatch = unpacked.match(/["']([^"']{30,}\.m3u8[^"']*)['"]/i);
-        if (srcMatch) {
-          let fileUrl = srcMatch[1];
-          if (fileUrl.startsWith("/"))
-            fileUrl = origin + fileUrl;
-          const quality = yield detectQualityFromM3U8(fileUrl);
-          return { url: fileUrl, quality, headers: { Referer: origin + "/" } };
-        }
       }
       return null;
     } catch (e) {
@@ -7149,27 +7183,52 @@ function resolveFilemoonStream(embedUrl) {
       const origin = getUrlOrigin(embedUrl);
       if (!origin)
         return null;
-      try {
-        const data = yield fetchJson(origin + "/api/videos/" + code + "/", {
-          headers: {
-            "Referer": embedUrl,
-            "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36",
-            "Accept": "application/json,*/*;q=0.8"
+      var MIRRORS = [
+        "https://bysevepoin.com",
+        "https://filemoon.sx",
+        "https://bysebuho.com"
+      ];
+      var origins = [origin];
+      for (var i = 0; i < MIRRORS.length; i++) {
+        if (MIRRORS[i] !== origin)
+          origins.push(MIRRORS[i]);
+      }
+      function tryOrigin(tryOriginUrl) {
+        return __async(this, null, function* () {
+          try {
+            const data = yield fetchJson(tryOriginUrl + "/api/videos/" + code + "/", {
+              headers: {
+                "Referer": embedUrl,
+                "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36",
+                "Accept": "application/json,*/*;q=0.8"
+              }
+            });
+            if (data && data.playback && data.playback.payload) {
+              const plain = byseDecryptPlayback(data.playback);
+              const best = pickBestByseSource(plain && plain.sources);
+              if (best) {
+                const quality = yield detectQualityFromM3U8(best.url);
+                return { ok: { url: best.url, quality, headers: { Referer: tryOriginUrl + "/" } } };
+              }
+              return { fail: "gone" };
+            }
+            return { fail: "gone" };
+          } catch (e) {
+            var msg = String(e && e.message || "");
+            if (msg.indexOf("HTTP 404") !== -1)
+              return { fail: "gone" };
+            return { fail: "blocked" };
           }
         });
-        if (data && data.playback && data.playback.payload) {
-          const plain = byseDecryptPlayback(data.playback);
-          const best = pickBestByseSource(plain && plain.sources);
-          if (best) {
-            const quality = yield detectQualityFromM3U8(best.url);
-            return { url: best.url, quality, headers: { Referer: origin + "/" } };
-          }
-          return null;
-        }
-        return null;
-      } catch (e) {
-        return null;
       }
+      for (var o = 0; o < origins.length; o++) {
+        var attempt = yield tryOrigin(origins[o]);
+        if (attempt.ok)
+          return attempt.ok;
+        if (attempt.fail === "gone")
+          return null;
+      }
+      return null;
     } catch (e) {
       return null;
     }
@@ -7315,17 +7374,104 @@ function resolveGoodstreamStream(embedUrl) {
     }
   });
 }
+function cfAllowedOrigin(embedUrl) {
+  try {
+    const m = String(embedUrl || "").match(/[?&]cf=([A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+)/);
+    if (!m)
+      return null;
+    let payload = m[1].split(".")[1].replace(/-/g, "+").replace(/_/g, "/");
+    while (payload.length % 4)
+      payload += "=";
+    const json = base64Decode2(payload);
+    if (!json)
+      return null;
+    const data = JSON.parse(json);
+    if (data && data.ao && data.ao.length)
+      return data.ao[0];
+    if (data && data.origin)
+      return data.origin;
+    return null;
+  } catch (e) {
+    return null;
+  }
+}
+function extractPgChallenge(html, embedUrl) {
+  try {
+    if (!html || html.indexOf("pg_challenge") === -1)
+      return null;
+    const grab = (name) => {
+      const m = html.match(new RegExp('name="' + name + '"\\s+value="([^"]+)"'));
+      return m && m[1];
+    };
+    const challenge = grab("pg_challenge");
+    const credential = grab("pg_credential");
+    const context = grab("pg_context");
+    if (!challenge || !credential || !context)
+      return null;
+    const fm = String(embedUrl || "").match(/embed-([^/.]+)\.html/i);
+    if (!fm)
+      return null;
+    return { challenge, credential, context, fileCode: fm[1] };
+  } catch (e) {
+    return null;
+  }
+}
+function extractPlaybackGrant(html) {
+  try {
+    if (!html)
+      return null;
+    const cm = html.match(/"credential"\s*:\s*"([0-9a-f]{64})"/i);
+    const um = html.match(/"url"\s*:\s*"(https?:[^"]+?\.m3u8[^"]*?)"/i);
+    if (!cm || !um)
+      return null;
+    return { credential: cm[1], url: um[1].replace(/\\\//g, "/") };
+  } catch (e) {
+    return null;
+  }
+}
 function resolveVimeosStream(embedUrl) {
   return __async(this, null, function* () {
     try {
       const origin = getUrlOrigin(embedUrl);
-      const html = yield fetchWithRetry(embedUrl, {
-        headers: {
-          "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
-          Accept: "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
-          Referer: origin + "/"
+      const UA2 = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
+      const cfOrigin = cfAllowedOrigin(embedUrl);
+      const pageHeaders = {
+        "User-Agent": UA2,
+        Accept: "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+        Referer: cfOrigin || origin + "/"
+      };
+      if (cfOrigin) {
+        pageHeaders["Sec-Fetch-Dest"] = "iframe";
+        pageHeaders["Sec-Fetch-Mode"] = "navigate";
+        pageHeaders["Sec-Fetch-Site"] = "cross-site";
+      }
+      let html = yield fetchWithRetry(embedUrl, { headers: pageHeaders }, 1, 12e3);
+      const pg = extractPgChallenge(html, embedUrl);
+      if (pg) {
+        const body = "op=embed&file_code=" + encodeURIComponent(pg.fileCode) + "&pg_challenge=" + encodeURIComponent(pg.challenge) + "&pg_credential=" + encodeURIComponent(pg.credential) + "&pg_context=" + encodeURIComponent(pg.context);
+        html = yield fetchWithRetry(embedUrl, {
+          method: "POST",
+          body,
+          headers: {
+            "User-Agent": UA2,
+            Accept: "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+            Referer: embedUrl,
+            Origin: origin,
+            "Content-Type": "application/x-www-form-urlencoded",
+            "Sec-Fetch-Dest": "document",
+            "Sec-Fetch-Mode": "navigate",
+            "Sec-Fetch-Site": "same-origin",
+            "Sec-Fetch-User": "?1",
+            "Upgrade-Insecure-Requests": "1"
+          }
+        }, 1, 12e3);
+        const grant = extractPlaybackGrant(html);
+        if (grant) {
+          const headers = { Referer: origin + "/", "X-XVS-Playback": grant.credential };
+          const quality2 = yield detectQualityFromM3U8(grant.url, headers);
+          return { url: grant.url, quality: quality2, headers };
         }
-      }, 1, 12e3);
+      }
       const url = extractUrlsetM3U8(html);
       if (!url)
         return null;

@@ -12,13 +12,16 @@
  *             -> { episodes[] { season, episode, player_url } }
  *   player    Cada player_url es https://videoapp.mov/e/{movie|novel|serie}/...
  *             -> la página tiene un iframe a vimeos.net/embed-....html?cf=<JWT>
- *             -> el embed de vimeos expone window.VIDAPI_CF_STREAM_RESPONSE
- *                con data.stream_urls[] (m3u8 directo).
+ *             -> el embed de vimeos ahora pone un reto "pg" (form POST) antes
+ *                del player; se resuelve con el resolver compartido de vimeos
+ *                (embedResolvers.js), que postea el reto y devuelve el m3u8
+ *                con el header X-XVS-Playback. El formato viejo
+ *                (VIDAPI_CF_STREAM_RESPONSE con data.stream_urls[]) ya no existe.
  *
- * OJO: el embed de vimeos solo sirve el stream si el Referer es videoapp.mov
- * o pelisjuanita.org (con Referer vimeos.net devuelve página sin stream).
- * Por eso la resolución del embed es propia (con Referer correcto) y no usa
- * el resolver genérico de vimeos de embedResolvers.js.
+ * OJO: el embed de vimeos ya no sirve el stream directo: pone un reto "pg"
+ * (form POST) antes del player. Se resuelve con el resolver compartido de
+ * vimeos (embedResolvers.js), que postea el reto y devuelve el m3u8 con el
+ * header X-XVS-Playback.
  *
  * MATCH POR TMDB ID (no solo por título): TMDB puede devolver el título con
  * otra ortografía que el sitio ("Bepannaah" vs "Bepannah") y el match por
@@ -39,7 +42,7 @@
  * QuickJS-safe: var/function, sin new Function/eval.
  */
 import { fetchJson, fetchText } from '../shared/http.js';
-import { getEmbedResolver, getServerLabel } from '../shared/embedResolvers.js';
+import { getEmbedResolver, getServerLabel, resolveVimeosStream } from '../shared/embedResolvers.js';
 
 var TMDB_API_KEY = '439c478a771f35c05022f9feabcca01c'; // misma que otros providers
 var API = 'https://pelisjuanita.org/api/rest/v1';
@@ -153,27 +156,9 @@ function episodioPlayerUrl(catalogId, season, episode) {
   return siguiente();
 }
 
-/** Extrae el m3u8 de VIDAPI_CF_STREAM_RESPONSE de la página del embed de vimeos. */
-function streamDeVimeos(html) {
-  try {
-    if (!html) return null;
-    var m = html.match(/stream_urls"\s*:\s*\[\s*"([^"]+?\.m3u8[^"]*?)"/i) ||
-            html.match(/stream_urls'\s*:\s*\[\s*'([^']+?\.m3u8[^']*?)'/i);
-    if (m && m[1]) {
-      var u = m[1].replace(/\\u0026/g, '&').replace(/\\\//g, '/');
-      if (u.indexOf('//') === 0) u = 'https:' + u;
-      if (u.indexOf('http') === 0) return u;
-    }
-    return null;
-  } catch (e) {
-    return null;
-  }
-}
-
 /**
  * Resuelve una player_url de videoapp.mov a video directo.
- * La página del player tiene un iframe (normalmente vimeos). El embed de
- * vimeos exige Referer videoapp.mov / pelisjuanita.org para servir el stream.
+ * La página del player tiene un iframe (normalmente vimeos).
  */
 function resolverPlayer(playerUrl) {
   if (!playerUrl) return Promise.resolve(null);
@@ -197,21 +182,19 @@ function resolverPlayer(playerUrl) {
       var src = iframes[idx];
       if (src.indexOf('//') === 0) src = 'https:' + src;
       if (src.indexOf('vimeos') !== -1) {
-        return fetchText(src, {
-          headers: {
-            'User-Agent': UA,
-            Accept: 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8',
-            Referer: 'https://videoapp.mov/'
-          }
-        }, 35000).then(function (vh) {
-          var u = streamDeVimeos(vh);
-          if (u) {
+        // Vimeos ahora pone un reto "pg" antes del player: lo resuelve el
+        // resolver compartido (postea el reto y devuelve el m3u8 con el
+        // header X-XVS-Playback que exige el CDN).
+        return resolveVimeosStream(src).then(function (r) {
+          if (r && r.url) {
+            var cab = { 'User-Agent': UA, Referer: BASE + '/' };
+            if (r.headers) { for (var k in r.headers) cab[k] = r.headers[k]; }
             return {
               title: 'Vimeos · Latino',
-              quality: 'HD',
+              quality: r.quality || 'HD',
               language: 'Latino',
-              url: u,
-              headers: { 'User-Agent': UA, Referer: BASE + '/' }
+              url: r.url,
+              headers: cab
             };
           }
           return probar(idx + 1);
