@@ -1059,6 +1059,165 @@ function extractCandidates(html) {
   return candidates;
 }
 
+
+// ---- AES-128-CBC (cifrado y descifrado, para el player vidhigh/filesunny) --
+
+function aes128ExpandKey(key) {
+  var Nk = 4, Nr = 10;
+  var w = [];
+  var i;
+  for (i = 0; i < Nk; i++) {
+    w.push([key[4 * i] & 255, key[4 * i + 1] & 255, key[4 * i + 2] & 255, key[4 * i + 3] & 255]);
+  }
+  for (i = Nk; i < 4 * (Nr + 1); i++) {
+    var t = w[i - 1].slice(0);
+    if (i % Nk === 0) {
+      t = [t[1], t[2], t[3], t[0]];
+      t = [AES_SBOX[t[0]], AES_SBOX[t[1]], AES_SBOX[t[2]], AES_SBOX[t[3]]];
+      t[0] = (t[0] ^ AES_RCON[i / Nk - 1]) & 255;
+    }
+    var pv = w[i - Nk];
+    w.push([(pv[0] ^ t[0]) & 255, (pv[1] ^ t[1]) & 255, (pv[2] ^ t[2]) & 255, (pv[3] ^ t[3]) & 255]);
+  }
+  var rk = [];
+  for (i = 0; i < 4 * (Nr + 1); i++) rk.push(w[i][0], w[i][1], w[i][2], w[i][3]);
+  return { rk: rk, Nr: Nr };
+}
+
+function aesShiftRows(s) {
+  for (var r = 1; r <= 3; r++) {
+    var row = [s[r], s[r + 4], s[r + 8], s[r + 12]];
+    for (var c = 0; c < 4; c++) s[r + 4 * c] = row[(c + r) % 4];
+  }
+}
+
+function aesMixColumns(s) {
+  for (var c = 0; c < 4; c++) {
+    var o = 4 * c;
+    var a0 = s[o], a1 = s[o + 1], a2 = s[o + 2], a3 = s[o + 3];
+    s[o] = gmul(a0, 2) ^ gmul(a1, 3) ^ a2 ^ a3;
+    s[o + 1] = a0 ^ gmul(a1, 2) ^ gmul(a2, 3) ^ a3;
+    s[o + 2] = a0 ^ a1 ^ gmul(a2, 2) ^ gmul(a3, 3);
+    s[o + 3] = gmul(a0, 3) ^ a1 ^ a2 ^ gmul(a3, 2);
+  }
+}
+
+function aesEncryptBlock(input, ks) {
+  var s = input.slice(0);
+  var Nr = ks.Nr;
+  aesAddRoundKey(s, ks.rk, 0);
+  for (var r = 1; r < Nr; r++) {
+    for (var i = 0; i < 16; i++) s[i] = AES_SBOX[s[i] & 255];
+    aesShiftRows(s);
+    aesMixColumns(s);
+    aesAddRoundKey(s, ks.rk, r);
+  }
+  for (var j = 0; j < 16; j++) s[j] = AES_SBOX[s[j] & 255];
+  aesShiftRows(s);
+  aesAddRoundKey(s, ks.rk, Nr);
+  return s;
+}
+
+function aes128CbcEncrypt(plainBytes, key, iv) {
+  var ks = aes128ExpandKey(key);
+  var pad = 16 - (plainBytes.length % 16);
+  var data = plainBytes.slice(0);
+  for (var i = 0; i < pad; i++) data.push(pad);
+  var out = [];
+  var prev = iv;
+  for (var off = 0; off < data.length; off += 16) {
+    var block = [];
+    for (var k = 0; k < 16; k++) block.push(data[off + k] ^ prev[k]);
+    var enc = aesEncryptBlock(block, ks);
+    for (var m = 0; m < 16; m++) out.push(enc[m]);
+    prev = enc;
+  }
+  return out;
+}
+
+function aes128CbcDecrypt(cipherBytes, key, iv) {
+  if (!cipherBytes || cipherBytes.length === 0 || cipherBytes.length % 16 !== 0) return null;
+  var ks = aes128ExpandKey(key);
+  var out = [];
+  var prev = iv;
+  for (var off = 0; off < cipherBytes.length; off += 16) {
+    var block = cipherBytes.slice(off, off + 16);
+    var dec = aesDecryptBlock(block, ks);
+    for (var i = 0; i < 16; i++) out.push(dec[i] ^ prev[i]);
+    prev = block;
+  }
+  var pad = out[out.length - 1];
+  if (pad < 1 || pad > 16 || pad > out.length) return null;
+  for (var j = out.length - pad; j < out.length; j++) {
+    if (out[j] !== pad) return null;
+  }
+  return out.slice(0, out.length - pad);
+}
+
+function hexToBytes(hex) {
+  var out = [];
+  var s = String(hex || '');
+  for (var i = 0; i + 1 < s.length; i += 2) out.push(parseInt(s.substr(i, 2), 16) & 255);
+  return out;
+}
+
+function bytesToHex(bytes) {
+  var out = '';
+  for (var i = 0; i < bytes.length; i++) {
+    var h = (bytes[i] & 255).toString(16);
+    out += (h.length === 1 ? '0' : '') + h;
+  }
+  return out;
+}
+
+// Player vidhigh/filesunny (embed69 lo sirve desde 2026-12-31 en vez de
+// vibuxer/morencius): SPA sin m3u8 en el HTML. El stream sale de
+// GET /api/stream/tracking?c=<hex>&transport=body, donde c es el slug
+// cifrado AES-128-CBC y la respuesta trae el JSON cifrado en el header
+// x-tracking. Llave/IV se derivan como en su bundle: codepoints hex de
+// unas constantes + dia UTC (llave) / host (IV), recortado a 32 hex.
+var VIDHIGH_KEY_HEX = '1d54a1d53c1d56e1d6811d53c1d6831d4da1d4d41d4e81d7d91d7da1d7db';
+var VIDHIGH_SALT_HEX = '1f5101f5dd1f5111f6aa1f6e126a1';
+
+function vidhighKeyIv(host) {
+  var dia = Math.floor(Date.now() / 86400000).toString(16);
+  var keyHex = (VIDHIGH_KEY_HEX + dia).slice(0, 32);
+  while (keyHex.length < 32) keyHex += '0';
+  var hostBytes = utf8Encode(host);
+  var ivHex = VIDHIGH_SALT_HEX + bytesToHex(hostBytes);
+  ivHex = ivHex.slice(0, 32);
+  while (ivHex.length < 32) ivHex += '0';
+  return { key: hexToBytes(keyHex), iv: hexToBytes(ivHex) };
+}
+
+function vidhighTrackingUrl(embedUrl) {
+  var m = String(embedUrl || '').match(/^(https?:\/\/([^\/]+))\/([A-Za-z0-9_-]+)/);
+  if (!m) return null;
+  var ki = vidhighKeyIv(m[2].toLowerCase());
+  var enc = aes128CbcEncrypt(utf8Encode(m[3]), ki.key, ki.iv);
+  return { url: m[1] + '/api/stream/tracking?c=' + bytesToHex(enc) + '&transport=body', host: m[2].toLowerCase(), ki: ki };
+}
+
+function vidhighDecryptTracking(hex, ki) {
+  try {
+    var plain = aes128CbcDecrypt(hexToBytes(String(hex || '').trim()), ki.key, ki.iv);
+    if (!plain) return null;
+    var data = JSON.parse(utf8DecodeBytes(plain));
+    var hls = data && data.stream && data.stream.hls;
+    return hls ? String(hls) : null;
+  } catch (e) {
+    return null;
+  }
+}
+
+var VIDHIGH_HOSTS = ['vidhigh', 'filesunny'];
+
+function isVidhigh(url) {
+  var u = String(url || '').toLowerCase();
+  for (var i = 0; i < VIDHIGH_HOSTS.length; i++) if (u.indexOf(VIDHIGH_HOSTS[i]) !== -1) return true;
+  return false;
+}
+
 // ---------------------------------------------------------------------------
 // Familias de servidores y reescritura de dominios (probado, sin cambios)
 // ---------------------------------------------------------------------------
@@ -1083,6 +1242,7 @@ function isStreamwish(url) {
 
 function familyOf(server, url) {
   var s = String(server || "").toLowerCase();
+  if (isVidhigh(url) || s === "vidhigh" || s === "filesunny") return "vidhigh";
   if (isStreamwish(url) || s === "streamwish") return "streamwish";
   if (isVidhide(url) || s === "vidhide") return "vidhide";
   return null;
@@ -1312,9 +1472,42 @@ function verificarCandidato(url, referer, reloj) {
 // (los que prioriza el jwplayer del host) EN PARALELO y gana el primero que
 // verifique; si ninguno verifica, se devuelve el primer candidato tal cual y
 // que decida el validador inyectado (es su trabajo, no negociable).
+
+// Resuelve vidhigh/filesunny via /api/stream/tracking (ver vidhighTrackingUrl).
+function resolverVidhigh(entrada, reloj) {
+  var req = vidhighTrackingUrl(entrada.url);
+  if (!req) return Promise.resolve(null);
+  var t = reloj.tope(PRESUPUESTO.embed);
+  if (!t) return Promise.resolve(null);
+  var origin = originOf(entrada.url);
+  return httpResponse(req.url, { Referer: entrada.url, Origin: origin, Accept: "application/json, text/plain, */*" }, t).then(function (res) {
+    if (!res) return null;
+    var header = null;
+    try { header = res.headers && res.headers.get ? res.headers.get("x-tracking") : null; } catch (e) {}
+    if (header) return header;
+    return res.text ? res.text() : null;
+  }).then(function (hex) {
+    var hls = vidhighDecryptTracking(hex, req.ki);
+    if (!hls) return null;
+    return verificarCandidato(hls, entrada.url, reloj).then(function (v) {
+      var org = originOf(hls);
+      return {
+        title: "Embed69 · Vidhigh",
+        quality: (v && v.ok ? qualityFromM3u8Body(v.body) : null) || "HD",
+        language: idiomaLabel(entrada.idioma),
+        url: hls,
+        headers: { Referer: origin + "/", Origin: origin, "User-Agent": UA },
+      };
+    });
+  }).catch(function () {
+    return null;
+  });
+}
+
 function resolverEmbed(entrada, reloj) {
   var fam = familyOf(entrada.servidor, entrada.url);
   if (!fam) return Promise.resolve(null);
+  if (fam === "vidhigh") return resolverVidhigh(entrada, reloj);
   var target = rewriteHost(entrada.url);
   if (fam === "vidhide") target = normalizeVidhideUrl(target);
   var origin = originOf(target);
@@ -1368,7 +1561,7 @@ function resolverEmbed(entrada, reloj) {
     if (!res || !res.url) return null;
     var org = originOf(res.url);
     return {
-      title: "Embed69 · " + (fam === "streamwish" ? "Streamwish" : "Vidhide"),
+      title: "Embed69 · " + (fam === "streamwish" ? "Streamwish" : fam === "vidhigh" ? "Vidhigh" : "Vidhide"),
       quality: res.quality || "Digital",
       language: idiomaLabel(entrada.idioma),
       url: res.url,
